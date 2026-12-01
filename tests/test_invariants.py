@@ -94,17 +94,42 @@ class TestDistributedInvariants(unittest.TestCase):
                     # Submit same req_id 5 times (simulating gateway/client retries)
                     r1 = await h.execute_reservation("dup-req-42", "bus-1", 2, wait_dissemination=True)
                     self.assertEqual(r1.status, "COMMITTED")
-                    for _ in range(4):
-                        rd = await h.execute_reservation("dup-req-42", "bus-1", 2, wait_dissemination=False)
-                        self.assertEqual(rd.status, "COMMITTED")
-                    # Exactly 2 seats must remain (not 0 and not overbooked)
                     ldr = h.raft.get_leader()
+                    for _ in range(4):
+                        rd = await ldr.propose_reservation("dup-req-42", "bus-1", 2)
+                        self.assertEqual(rd.status, "COMMITTED")
+                        self.assertTrue(rd.duplicate)
+                        self.assertEqual(rd.state_version, 1)
+                    # Exactly 2 seats must remain (not 0 and not overbooked)
                     self.assertEqual(ldr.allocated["bus-1"], 2)
                     # Verify all 8 subscribers converged to remaining == 2
                     for sub in h.subscribers:
                         self.assertEqual(sub.remaining["bus-1"], 2)
+                    saved_term = ldr.current_term
+                    saved_log_len = len(ldr.log)
+                    saved_leader_id = ldr.node_id
                 finally:
                     await h.stop()
+
+                # Verify genuine SQLite WAL crash-recovery reload on restart
+                from vcube_ps_fed.network import NetworkFaultController
+                from vcube_ps_fed.raft import RaftNode
+
+                net2 = NetworkFaultController(cfg)
+                restarted = RaftNode(
+                    node_id=saved_leader_id,
+                    peers=h.raft.node_ids,
+                    net=net2,
+                    initial_capacities=caps,
+                    wal_path=os.path.join(tmpdir, f"{saved_leader_id}.db"),
+                )
+                try:
+                    self.assertEqual(restarted.current_term, saved_term)
+                    self.assertEqual(len(restarted.log), saved_log_len)
+                    self.assertEqual(restarted.log[0].command["req_id"], "dup-req-42")
+                finally:
+                    if restarted._wal_conn is not None:
+                        restarted._wal_conn.close()
 
         asyncio.run(run())
 
@@ -190,6 +215,35 @@ class TestDistributedInvariants(unittest.TestCase):
                 for s in alive_subs:
                     self.assertEqual(s.applied_version, 8, f"{s.node_id} applied_version={s.applied_version} != 8")
                     self.assertEqual(s.remaining["bus-1"], 32, f"{s.node_id} remaining={s.remaining['bus-1']} != 32")
+            finally:
+                await h.stop()
+
+        asyncio.run(run())
+
+    def test_control_plane_sync_fallback_when_all_peers_lack_version(self):
+        async def run():
+            caps = {"bus-1": 20}
+            cfg = NetworkConfig(control_delay_ms=1.0, data_delay_ms=1.5, egress_bw_mbps=50.0, payload_pad_bytes=128)
+            h = ReservationSystemHarness("C5", k_control=5, n_subscribers=4, initial_capacities=caps, net_config=cfg)
+            await h.start()
+            try:
+                for i in range(3):
+                    r = await h.execute_reservation(f"fb-{i}", "bus-1", 1, wait_dissemination=True)
+                    self.assertEqual(r.status, "COMMITTED")
+
+                # Simulate an extreme scenario where every subscriber lost version 2 from its local history
+                # and sub-3 missed version 2 while holding version 3 buffered behind the gap
+                for s in h.subscribers:
+                    s.event_history.pop(2, None)
+                sub3 = h.subscribers[3]
+                sub3.applied_version = 1
+                sub3.remaining["bus-1"] = 19
+                sub3.pending_by_version = {3: dict(h.raft.get_leader().committed_events_by_version[3])}
+
+                # Allow heartbeat/gap-sync loop to escalate from peers to the Raft control plane
+                await asyncio.sleep(0.45)
+                self.assertEqual(sub3.applied_version, 3)
+                self.assertEqual(sub3.remaining["bus-1"], 17)
             finally:
                 await h.stop()
 

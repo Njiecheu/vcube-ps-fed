@@ -68,7 +68,7 @@ class RaftNode:
         self.voted_for: Optional[str] = None
         self.log: List[LogEntry] = []  # 1-indexed externally; index i is self.log[i-1]
 
-        # Optional durable SQLite WAL
+        # Optional durable SQLite WAL (persists log entries + current_term/voted_for metadata)
         self._wal_conn: Optional[sqlite3.Connection] = None
         if wal_path:
             os.makedirs(os.path.dirname(wal_path), exist_ok=True)
@@ -78,7 +78,11 @@ class RaftNode:
             self._wal_conn.execute(
                 "CREATE TABLE IF NOT EXISTS raft_log (idx INTEGER PRIMARY KEY, term INTEGER, cmd TEXT)"
             )
+            self._wal_conn.execute(
+                "CREATE TABLE IF NOT EXISTS raft_meta (key TEXT PRIMARY KEY, val TEXT)"
+            )
             self._wal_conn.commit()
+            self._load_from_wal()
 
         # Volatile Raft state
         self.state: str = "FOLLOWER"  # FOLLOWER | CANDIDATE | LEADER
@@ -97,6 +101,9 @@ class RaftNode:
         self.allocated: Dict[str, int] = {v: 0 for v in initial_capacities}
         self.state_version: int = 0
         self.idempotency_cache: Dict[str, ReservationResult] = {}
+        self.committed_events_by_version: Dict[int, Dict[str, Any]] = {}
+        self.committed_results_by_version: Dict[int, Tuple[LogEntry, ReservationResult]] = {}
+        self.last_acked_version: int = 0
 
         # Pending client futures keyed by log index
         self._pending_futures: Dict[int, asyncio.Future[ReservationResult]] = {}
@@ -191,6 +198,7 @@ class RaftNode:
         if new_term > self.current_term:
             self.current_term = new_term
             self.voted_for = None
+            self._persist_meta()
         self.state = "FOLLOWER"
         if was_leader:
             for idx, fut in list(self._pending_futures.items()):
@@ -210,6 +218,7 @@ class RaftNode:
         self.current_term += 1
         self.state = "CANDIDATE"
         self.voted_for = self.node_id
+        self._persist_meta()
         self.leader_id = None
         self.votes_received = {self.node_id}
         self._last_heartbeat_recv = time.perf_counter()
@@ -235,6 +244,12 @@ class RaftNode:
             self.match_index[p] = 0
             self.last_ack_from[p] = now
         await self._broadcast_append_entries()
+        # Idempotently replay any already-committed versions not yet acknowledged by the data plane
+        if self.on_commit is not None and self.state_version > self.last_acked_version:
+            for ver in range(self.last_acked_version + 1, self.state_version + 1):
+                pair = self.committed_results_by_version.get(ver)
+                if pair is not None:
+                    await self.on_commit(self, pair[0], pair[1])
 
     async def _broadcast_append_entries(self) -> None:
         await asyncio.gather(*(self._send_append_entries(p) for p in self.peers))
@@ -257,6 +272,7 @@ class RaftNode:
             "prev_log_term": prev_term,
             "entries": entries,
             "leader_commit": self.commit_index,
+            "leader_acked_ver": self.last_acked_version,
             "quorum_active": self._has_active_quorum(),
         }
         await self.endpoint.send(peer, msg)
@@ -273,9 +289,33 @@ class RaftNode:
             await self._handle_append_entries_resp(msg)
         elif mtype == "VCUBE_ROOT_ACK":
             rid = msg.get("req_id", "")
+            acked_ver = int(msg.get("state_version", 0))
+            if acked_ver > self.last_acked_version:
+                self.last_acked_version = acked_ver
             fut = self._root_ack_futures.pop(rid, None)
             if fut is not None and not fut.done():
                 fut.set_result(int(msg.get("root_idx", -1)))
+        elif mtype == "VCUBE_SYNC_REQ":
+            await self._handle_control_sync_req(msg)
+
+    async def _handle_control_sync_req(self, msg: Dict[str, Any]) -> None:
+        """Control-plane fallback sync: serve missing committed versions to lagging data-plane subscribers."""
+        if self.state != "LEADER" or self.net.is_crashed(self.node_id):
+            return
+        from_v = int(msg.get("from_version", 1))
+        to_v = int(msg.get("to_version", self.state_version))
+        hi = min(max(to_v, from_v), self.state_version)
+        events = [
+            self.committed_events_by_version[v]
+            for v in range(from_v, hi + 1)
+            if v in self.committed_events_by_version
+        ]
+        if events:
+            await self.endpoint.send(
+                msg["src"],
+                {"type": "VCUBE_SYNC_RESP", "events": events[:64]},
+                pad_payload=False,
+            )
 
     async def _handle_request_vote(self, msg: Dict[str, Any]) -> None:
         term = int(msg["term"])
@@ -291,6 +331,7 @@ class RaftNode:
             up_to_date = (c_last_term > my_last_term) or (c_last_term == my_last_term and c_last_idx >= my_last_idx)
             if up_to_date:
                 self.voted_for = cand
+                self._persist_meta()
                 self._last_heartbeat_recv = time.perf_counter()
                 grant = True
         await self.endpoint.send(
@@ -323,6 +364,9 @@ class RaftNode:
             self._step_down(term)
         self.leader_id = leader
         self._leader_quorum_active = bool(msg.get("quorum_active", True))
+        leader_acked_ver = int(msg.get("leader_acked_ver", 0))
+        if leader_acked_ver > self.last_acked_version:
+            self.last_acked_version = leader_acked_ver
         self._last_heartbeat_recv = time.perf_counter()
 
         prev_idx = int(msg["prev_log_index"])
@@ -341,6 +385,7 @@ class RaftNode:
             if e.index <= len(self.log):
                 if self.log[e.index - 1].term != e.term:
                     self.log = self.log[: e.index - 1]
+                    self._truncate_wal_from(e.index)
                     self.log.append(e)
                     self._persist_entry(e)
             else:
@@ -390,6 +435,39 @@ class RaftNode:
         if candidate_commit > self.commit_index and self._term_at(candidate_commit) == self.current_term:
             self.commit_index = candidate_commit
             await self._apply_committed()
+
+    def _load_from_wal(self) -> None:
+        """Reload persisted current_term, voted_for, and replicated log entries on crash-recovery restart."""
+        if self._wal_conn is None:
+            return
+        cur = self._wal_conn.execute("SELECT key, val FROM raft_meta")
+        meta = dict(cur.fetchall())
+        if "current_term" in meta:
+            self.current_term = int(meta["current_term"])
+        if "voted_for" in meta:
+            self.voted_for = meta["voted_for"] or None
+        cur = self._wal_conn.execute("SELECT idx, term, cmd FROM raft_log ORDER BY idx ASC")
+        self.log = [
+            LogEntry(term=int(term), index=int(idx), command=json.loads(cmd))
+            for idx, term, cmd in cur.fetchall()
+        ]
+
+    def _persist_meta(self) -> None:
+        if self._wal_conn is not None:
+            self._wal_conn.execute(
+                "INSERT OR REPLACE INTO raft_meta (key, val) VALUES ('current_term', ?)",
+                (str(self.current_term),),
+            )
+            self._wal_conn.execute(
+                "INSERT OR REPLACE INTO raft_meta (key, val) VALUES ('voted_for', ?)",
+                (self.voted_for or "",),
+            )
+            self._wal_conn.commit()
+
+    def _truncate_wal_from(self, start_idx: int) -> None:
+        if self._wal_conn is not None:
+            self._wal_conn.execute("DELETE FROM raft_log WHERE idx >= ?", (start_idx,))
+            self._wal_conn.commit()
 
     def _persist_entry(self, entry: LogEntry) -> None:
         if self._wal_conn is not None:
@@ -448,6 +526,16 @@ class RaftNode:
                 log_index=entry.index,
                 state_version=self.state_version,
             )
+            self.committed_events_by_version[self.state_version] = {
+                "req_id": req_id,
+                "vehicle_id": vehicle_id,
+                "seats": seats,
+                "remaining": rem,
+                "term": entry.term,
+                "log_index": entry.index,
+                "state_version": self.state_version,
+            }
+            self.committed_results_by_version[self.state_version] = (entry, res)
         else:
             res = ReservationResult(
                 status="REJECTED_CAPACITY",
@@ -488,6 +576,7 @@ class RaftNode:
                 remaining=cached.remaining,
                 term=cached.term,
                 log_index=cached.log_index,
+                state_version=cached.state_version,
                 duplicate=True,
             )
 

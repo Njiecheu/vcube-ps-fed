@@ -94,6 +94,7 @@ class VCubeSubscriberNode:
         enable_heartbeat_fd: bool = True,
         probe_interval_ms: int = 80,
         suspect_timeout_ms: int = 200,
+        control_plane_sync_targets: Optional[List[str]] = None,
     ) -> None:
         self.index = index
         self.node_id = all_node_ids[index]
@@ -103,6 +104,9 @@ class VCubeSubscriberNode:
         self.d = vcube_dimensions(self.n)
         self.net = net
         self.on_delivered = on_delivered
+        self.control_plane_sync_targets: List[str] = list(control_plane_sync_targets or [])
+        self._gap_sync_attempts: int = 0
+        self._last_gap_base: int = -1
 
         # Non-oracle VCube heartbeat failure detector state
         self.enable_heartbeat_fd = enable_heartbeat_fd
@@ -188,6 +192,12 @@ class VCubeSubscriberNode:
                     self._probe_sent_at[j] = now
                 await self.endpoint.send(self.all_node_ids[j], ping, pad_payload=False)
 
+            # If a higher version is buffered behind a persistent gap, trigger catch-up (with control-plane fallback)
+            if self.pending_by_version:
+                highest_pending = max(self.pending_by_version.keys())
+                peer_target = self.all_node_ids[j] if (j is not None and j != self.index) else ""
+                await self._maybe_request_sync(peer_target, highest_pending)
+
     async def _on_message(self, msg: Dict[str, Any]) -> None:
         mtype = msg.get("type")
         if mtype == "VCUBE_COMMIT_EVENT":
@@ -252,12 +262,24 @@ class VCubeSubscriberNode:
             return
         self._last_sync_req_at = now
         self.sync_requests_sent += 1
+        if self._last_gap_base != self.applied_version:
+            self._last_gap_base = self.applied_version
+            self._gap_sync_attempts = 0
+        self._gap_sync_attempts += 1
+
         req = {
             "type": "VCUBE_SYNC_REQ",
             "from_version": self.applied_version + 1,
             "to_version": target_ver,
         }
-        await self.endpoint.send(peer_id, req, pad_payload=False)
+        # Fall back to the Raft control plane if peer sync did not resolve the gap (or no live peer is available)
+        if self.control_plane_sync_targets and (not peer_id or self._gap_sync_attempts >= 2):
+            await asyncio.gather(
+                *(self.endpoint.send(cid, req, pad_payload=False) for cid in self.control_plane_sync_targets)
+            )
+            return
+        if peer_id:
+            await self.endpoint.send(peer_id, req, pad_payload=False)
 
     async def _handle_sync_req(self, msg: Dict[str, Any]) -> None:
         from_v = int(msg["from_version"])
@@ -286,7 +308,12 @@ class VCubeSubscriberNode:
         if msg.get("ack_to"):
             await self.endpoint.send(
                 msg["ack_to"],
-                {"type": "VCUBE_ROOT_ACK", "req_id": msg["req_id"], "root_idx": self.index},
+                {
+                    "type": "VCUBE_ROOT_ACK",
+                    "req_id": msg["req_id"],
+                    "root_idx": self.index,
+                    "state_version": int(msg.get("state_version", 0)),
+                },
                 pad_payload=False,
             )
 

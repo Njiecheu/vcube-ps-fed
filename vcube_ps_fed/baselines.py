@@ -440,6 +440,7 @@ class ReservationSystemHarness:
             self.broker = CentralBrokerNode(self._sub_ids, self.net)
         if mode in ("C1", "C2", "C3", "C5"):
             use_vcube_fd = mode in ("C1", "C5")
+            cp_targets = self.raft.node_ids if (mode == "C5" and self.raft is not None) else None
             self.subscribers = [
                 VCubeSubscriberNode(
                     index=i,
@@ -448,6 +449,7 @@ class ReservationSystemHarness:
                     initial_capacities=initial_capacities,
                     on_delivered=self._record_delivery,
                     enable_heartbeat_fd=use_vcube_fd,
+                    control_plane_sync_targets=cp_targets,
                 )
                 for i in range(n_subscribers)
             ]
@@ -520,7 +522,6 @@ class ReservationSystemHarness:
                         root_idx = 0
                     loop = asyncio.get_running_loop()
                     ack_fut: asyncio.Future[int] = loop.create_future()
-                    ack_key = f"{res.req_id}:{root_idx}"
                     leader._root_ack_futures[res.req_id] = ack_fut
                     msg = {
                         "type": "VCUBE_COMMIT_EVENT",
