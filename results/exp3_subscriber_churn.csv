@@ -1,0 +1,5 @@
+crashed_subscribers,alive_subscribers,runs,delivery_completeness_pct,commit_p50_ms,commit_p50_ci95,post_reconfig_dissem_p95_ms,post_reconfig_dissem_ci95,fd_reconfig_ms,fd_reconfig_ci95,mean_sync_recovered_events
+0,16,5,100.0,8.1,0.22,35.43,1.2,,,0.0
+2,14,5,100.0,8.1,0.15,35.39,1.67,580.3,90.9,0.0
+4,12,5,100.0,8.19,0.12,35.23,0.89,626.1,19.3,0.0
+6,10,5,100.0,8.06,0.12,34.57,0.69,893.5,39.5,1.2
