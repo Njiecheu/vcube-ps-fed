@@ -311,8 +311,9 @@ def make_contention_figure(exp2: list) -> None:
 
 
 def make_faults_wan_figure(exp3: dict, exp4: list) -> None:
-    """Print-safe hatched bar charts for separated write/read availability and federated WAN comparison."""
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(9.4, 3.30))
+    """Print-safe hatched bar charts for fault resilience and uncongested vs constrained WAN."""
+    fig, (ax1, ax2, ax3) = plt.subplots(1, 3, figsize=(10.6, 3.35),
+                                        gridspec_kw={"width_ratios": [1.0, 1.0, 1.0]})
 
     # Panel (a): Separated Write Availability vs Stale-Committed Read Availability
     crashes = exp3["control_plane_crashes"]
@@ -320,60 +321,80 @@ def make_faults_wan_figure(exp3: dict, exp4: list) -> None:
     aw = [r["steady_write_avail_pct"] for r in crashes]
     ar = [r["steady_read_avail_pct"] for r in crashes]
     x = np.arange(len(fs))
-    w = 0.34
+    w = 0.35
 
     b1 = ax1.bar(x - w / 2, aw, width=w, color="#1B4F72", edgecolor="#1A1A1A", linewidth=0.7,
-                 label="Write availability $A_W$ (quorum)", zorder=3)
+                 label="Write avail. $A_W$ (quorum)", zorder=3)
     b2 = ax1.bar(x + w / 2, ar, width=w, color="#D5DCE4", edgecolor="#1A1A1A", linewidth=0.7,
-                 hatch="///", label="Read availability $A_R$ (committed / stale)", zorder=3)
+                 hatch="///", label="Read avail. $A_R$ (cached)", zorder=3)
 
     for rect in list(b1) + list(b2):
         h = rect.get_height()
-        ax1.text(rect.get_x() + rect.get_width() / 2, h + 2.0, f"{h:.0f}%",
-                 ha="center", va="bottom", fontsize=7.6, color="#1A1A1A")
+        ax1.text(rect.get_x() + rect.get_width() / 2, h + 2.2, f"{h:.0f}%",
+                 ha="center", va="bottom", fontsize=7.0, color="#1A1A1A")
 
     ax1.axvline(2.5, color="#666666", linestyle="--", linewidth=0.85, zorder=2)
-    ax1.text(2.43, 114.5, "Quorum intact", ha="right", va="top", fontsize=7.4, style="italic", color="#444444")
-    ax1.text(2.57, 114.5, "Quorum lost", ha="left", va="top", fontsize=7.4, style="italic", color="#8B1E1E")
+    ax1.text(2.42, 114.5, "Quorum\nintact", ha="right", va="bottom", fontsize=6.9, style="italic", color="#444444")
+    ax1.text(2.58, 114.5, "Quorum\nlost", ha="left", va="bottom", fontsize=6.9, style="italic", color="#8B1E1E")
 
     ax1.set_xticks(x)
-    ax1.set_xticklabels([f"$f={f}$\n({5-f}/5 alive)" for f in fs])
+    ax1.set_xticklabels([f"$f={f}$\n({5-f}/5)" for f in fs], fontsize=7.6)
     ax1.set_yticks([0, 20, 40, 60, 80, 100])
-    ax1.set_ylim(0, 146)
+    ax1.set_ylim(0, 148)
     ax1.set_ylabel("Steady-state availability (%)")
-    ax1.set_title("(a) Control-plane crash resilience ($k = 5$)", pad=7)
-    ax1.legend(loc="upper left", frameon=False, fontsize=7.6, ncol=1, borderaxespad=0.3)
+    ax1.set_title("(a) Crash resilience ($k = 5$)", pad=7)
+    ax1.legend(loc="upper left", frameon=False, fontsize=7.1, ncol=1, borderaxespad=0.25)
 
-    # Panel (b): Federated WAN Commit & Dissemination Latency (N = 32) with 95% CI whiskers
+    # Helper for WAN panels (b) uncongested 25 Mbps and (c) constrained 8 Mbps
     modes = ["C2", "C3", "C4", "C5"]
-    wan_commit = [next(r["commit_p95_ms"] for r in exp4 if r["profile"] == "WAN" and r["mode"] == m) for m in modes]
-    wan_commit_ci = [next(r.get("commit_p95_ci95", 0.0) for r in exp4 if r["profile"] == "WAN" and r["mode"] == m) for m in modes]
-    wan_dissem = [next(r["dissem_p95_ms"] for r in exp4 if r["profile"] == "WAN" and r["mode"] == m) for m in modes]
-    wan_dissem_ci = [next(r.get("dissem_p95_ci95", 0.0) for r in exp4 if r["profile"] == "WAN" and r["mode"] == m) for m in modes]
     xm = np.arange(len(modes))
+    y_top = 640
 
-    wb1 = ax2.bar(xm - w / 2, wan_commit, yerr=wan_commit_ci, capsize=2.4, width=w,
-                  color="#C2882A", edgecolor="#1A1A1A", linewidth=0.7,
-                  error_kw=dict(ecolor="#1A1A1A", elinewidth=0.8, capthick=0.75),
-                  label="Write commit p95 (95% CI)", zorder=3)
-    wb2 = ax2.bar(xm + w / 2, wan_dissem, yerr=wan_dissem_ci, capsize=2.4, width=w,
-                  color="#4C78A8", edgecolor="#1A1A1A", linewidth=0.7, hatch="///",
-                  error_kw=dict(ecolor="#1A1A1A", elinewidth=0.8, capthick=0.75),
-                  label="Full dissemination p95 (95% CI)", zorder=3)
+    def plot_wan_panel(ax, profile: str, title: str, xlabels: list[str], show_ylabel: bool, show_legend: bool):
+        wan_commit = [next(r["commit_p95_ms"] for r in exp4 if r["profile"] == profile and r["mode"] == m) for m in modes]
+        wan_commit_ci = [next(r.get("commit_p95_ci95", 0.0) for r in exp4 if r["profile"] == profile and r["mode"] == m) for m in modes]
+        wan_dissem = [next(r["dissem_p95_ms"] for r in exp4 if r["profile"] == profile and r["mode"] == m) for m in modes]
+        wan_dissem_ci = [next(r.get("dissem_p95_ci95", 0.0) for r in exp4 if r["profile"] == profile and r["mode"] == m) for m in modes]
 
-    for rect, ci in list(zip(wb1, wan_commit_ci)) + list(zip(wb2, wan_dissem_ci)):
-        h = rect.get_height()
-        ax2.text(rect.get_x() + rect.get_width() / 2, h + ci + 7, f"{h:.0f}",
-                 ha="center", va="bottom", fontsize=7.6, color="#1A1A1A")
+        wb1 = ax.bar(xm - w / 2, wan_commit, yerr=wan_commit_ci, capsize=2.2, width=w,
+                     color="#C2882A", edgecolor="#1A1A1A", linewidth=0.7,
+                     error_kw=dict(ecolor="#1A1A1A", elinewidth=0.75, capthick=0.7),
+                     label="Write commit p95 (95% CI)", zorder=3)
+        wb2 = ax.bar(xm + w / 2, wan_dissem, yerr=wan_dissem_ci, capsize=2.2, width=w,
+                     color="#4C78A8", edgecolor="#1A1A1A", linewidth=0.7, hatch="///",
+                     error_kw=dict(ecolor="#1A1A1A", elinewidth=0.75, capthick=0.7),
+                     label="Full dissem. p95 (95% CI)", zorder=3)
 
-    ax2.set_xticks(xm)
-    ax2.set_xticklabels(["C2\nUnicast", "C3\nBroker", "C4\nVCube-AB", "C5\nVCube-PS-Fed"])
-    ax2.set_ylabel("Latency (ms)")
-    ax2.set_title("(b) Federated WAN latency ($k = 5$ regional, $N = 32$ remote)", pad=7)
-    ax2.set_ylim(0, max(wan_commit + wan_dissem) * 1.22)
-    ax2.legend(loc="upper left", frameon=False, fontsize=7.6)
+        for rect, ci in list(zip(wb1, wan_commit_ci)) + list(zip(wb2, wan_dissem_ci)):
+            h = rect.get_height()
+            ax.text(rect.get_x() + rect.get_width() / 2, h + ci + 9, f"{h:.0f}",
+                    ha="center", va="bottom", fontsize=7.0, color="#1A1A1A")
 
-    fig.tight_layout(w_pad=1.8)
+        ax.set_xticks(xm)
+        ax.set_xticklabels(xlabels, fontsize=7.5)
+        ax.set_ylim(0, y_top)
+        ax.set_yticks([0, 100, 200, 300, 400, 500, 600])
+        if show_ylabel:
+            ax.set_ylabel("Latency (ms)")
+        ax.set_title(title, pad=7)
+        if show_legend:
+            ax.legend(loc="upper left", frameon=False, fontsize=7.1, borderaxespad=0.25)
+
+    plot_wan_panel(
+        ax2, "WAN", "(b) WAN uncongested (25 Mbps)",
+        ["C2\nUnicast", "C3\nBroker", "C4\nVCube-AB", "C5\nOurs"],
+        show_ylabel=True, show_legend=True,
+    )
+    plot_wan_panel(
+        ax3, "WAN-8M", "(c) WAN constrained (8 Mbps)",
+        ["C2*\n(24% ok)", "C3\nBroker", "C4\nVCube-AB", "C5\nOurs"],
+        show_ylabel=False, show_legend=False,
+    )
+    ax3.text(0.03, 0.96, "*C2 drops 76% of writes\n (leader uplink saturated)",
+             transform=ax3.transAxes, ha="left", va="top",
+             fontsize=6.9, style="italic", color="#8B1E1E")
+
+    fig.tight_layout(w_pad=1.4)
     save_fig(fig, "fig_faults_wan")
 
 

@@ -522,11 +522,12 @@ async def run_exp3_faults_and_partitions() -> Dict[str, Any]:
 
 
 async def run_exp4_lan_vs_wan() -> List[Dict[str, Any]]:
-    """Exp 4: LAN vs Federated Multi-Region WAN (k=5 regional Raft + WAL, N=32, 5 runs x 50 reqs)."""
-    print("\n=== Experiment 4: LAN vs Federated WAN (k=5, N=32, WAL ON, 5 runs x 50 reqs = 250 ops/pt) ===")
+    """Exp 4: LAN vs Uncongested WAN (25 Mbps) vs Constrained WAN (8 Mbps) (k=5 regional Raft + WAL, N=32, 5 runs x 50 reqs)."""
+    print("\n=== Experiment 4: LAN vs Federated WAN (25 Mbps & 8 Mbps, k=5, N=32, WAL ON, 5 runs x 50 reqs = 250 ops/pt) ===")
     profiles = [
         ("LAN", NetworkConfig(control_delay_ms=2.0, control_jitter_ms=0.4, data_delay_ms=3.0, data_jitter_ms=0.6, egress_bw_mbps=25.0, payload_pad_bytes=1024, seed=4100)),
         ("WAN", NetworkConfig(control_delay_ms=3.0, control_jitter_ms=0.6, data_delay_ms=25.0, data_jitter_ms=4.0, egress_bw_mbps=25.0, payload_pad_bytes=1024, seed=4200)),
+        ("WAN-8M", NetworkConfig(control_delay_ms=3.0, control_jitter_ms=0.6, data_delay_ms=25.0, data_jitter_ms=4.0, egress_bw_mbps=8.0, payload_pad_bytes=1024, seed=4300)),
     ]
     modes = ["C2", "C3", "C4", "C5"]
     runs = 5
